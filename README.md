@@ -152,7 +152,7 @@ Results:
 
 [MISSING] 1 package(s) in baseline but NOT in interceptor-02:
 ------------------------------------------------------
-  nvtop                                     (baseline: 3.1.0-1.el9)
+  nvtop                                     (baseline: 3.3.2-1.el10_1)
 
   >> Quick Fix:
   ssh interceptor-02 'sudo dnf install -y nvtop'
@@ -177,3 +177,4 @@ Reports are only generated for nodes with at least one difference. Clean nodes p
 ## License
 
 MIT
+

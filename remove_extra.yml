@@ -1,0 +1,70 @@
+---
+# remove_extra.yml
+# Removes packages that are present on target nodes but NOT in the baseline.
+#
+# WARNING: This playbook removes packages. Review extras_summary.txt carefully
+# before running. Extra packages are often installed intentionally
+# (e.g. GPU-specific tools, local debugging utilities).
+#
+# Usage:
+#   1. Review what will be removed:
+#        cat ./pkg_audit_reports/extras_summary.txt
+#
+#   2. Dry run first (strongly recommended):
+#        ansible-playbook remove_extra.yml --check \
+#          -e "report_dir=/path/to/pkg_audit_reports partition=cpu"
+#
+#   3. Run for real only after confirming the list is safe:
+#        ansible-playbook remove_extra.yml \
+#          -e "report_dir=/path/to/pkg_audit_reports partition=cpu"
+
+- name: Remove extra packages not present in baseline
+  hosts: "{{ partition }}"
+  become: true
+  gather_facts: false
+
+  vars:
+    report_dir: "./pkg_audit_reports"
+
+  tasks:
+    - name: Set short hostname (strip domain if FQDN)
+      set_fact:
+        short_hostname: "{{ inventory_hostname.split('.')[0] }}"
+
+    - name: Check if audit report exists for this node
+      delegate_to: localhost
+      stat:
+        path: "{{ report_dir }}/audit_{{ short_hostname }}.json"
+      register: report_stat
+
+    - name: Skip node if no report found
+      meta: end_host
+      when: not report_stat.stat.exists
+
+    - name: Load audit report
+      delegate_to: localhost
+      slurp:
+        src: "{{ report_dir }}/audit_{{ short_hostname }}.json"
+      register: report_raw
+
+    - name: Parse audit report
+      set_fact:
+        audit: "{{ report_raw.content | b64decode | from_json }}"
+
+    - name: Skip node if no extra packages
+      meta: end_host
+      when: audit.extra | length == 0
+
+    - name: Show packages to be removed
+      debug:
+        msg: "Will remove from {{ inventory_hostname }}: {{ audit.extra | map(attribute='name') | list }}"
+
+    - name: Remove extra packages
+      dnf:
+        name: "{{ item.name }}"
+        state: absent
+      loop: "{{ audit.extra }}"
+
+    - name: Report removal summary
+      debug:
+        msg: "Removed {{ audit.extra | length }} extra package(s) from {{ inventory_hostname }}."

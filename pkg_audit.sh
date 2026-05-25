@@ -1,14 +1,15 @@
 #!/bin/bash
 # Script: pkg_audit.sh
+# Version: v1.1
 # Description: Audit RPM package consistency across cluster nodes.
 #              Supports single-pair comparison or full partition sweep.
+#              Outputs text, JSON, or CSV reports for Ansible integration.
 # Author: Ghanghoon "Will" Paik
 # Updated: May 2026
-# Version: v1.0
 #
 # Prerequisites:
 #   - SSH public key authentication required between nodes
-#   - If SSH requires sudo on your cluster, use the --sudo flag
+#   - If SSH requires sudo on your cluster, use the -s flag
 #   - GNU Parallel (optional, falls back to xargs -P if unavailable)
 #
 # Usage:
@@ -18,11 +19,13 @@
 #     -b  Baseline node (required for single mode)
 #     -t  Target node   (required for single mode)
 #     -p  Slurm partition name (enables sweep mode)
+#     -f  Output format: text (default), json, csv
 #     -j  Parallel jobs (default: 1, use carefully on login nodes)
 #     -o  Output directory for diff reports (default: ./pkg_audit_reports)
 #     -s  Use sudo for SSH (needed on some clusters)
 #     -v  Verbose: print full diff to terminal in addition to summary
-#     -h  Show this help
+#     -h  / --help     Show this help
+#     --version        Show version
 
 # ===== Color Codes =====
 RED='\033[0;31m'
@@ -42,17 +45,16 @@ OUTPUT_DIR="./pkg_audit_reports"
 VERBOSE=false
 SWEEP_MODE=false
 USE_SUDO=false
+FORMAT="text"
 
 # ===== Usage =====
 usage() {
-    # Print only the file header block (up to first non-comment line)
     awk '/^# Script:/{found=1} found && /^#/{print} found && /^[^#]/{exit}' "$0" \
         | sed 's/^# \{0,1\}//'
     exit 0
 }
 
 # ===== Argument Parsing =====
-# Handle long options before getopts (getopts only supports single-dash flags)
 for arg in "$@"; do
     case "$arg" in
         --help)    usage ;;
@@ -60,11 +62,12 @@ for arg in "$@"; do
     esac
 done
 
-while getopts "b:t:p:j:o:svh" opt; do
+while getopts "b:t:p:f:j:o:svh" opt; do
     case $opt in
         b) BASELINE_HOST="$OPTARG" ;;
         t) TARGET_HOST="$OPTARG" ;;
         p) PARTITION="$OPTARG"; SWEEP_MODE=true ;;
+        f) FORMAT="$OPTARG" ;;
         j) PARALLEL_JOBS="$OPTARG" ;;
         o) OUTPUT_DIR="$OPTARG" ;;
         s) USE_SUDO=true ;;
@@ -73,6 +76,12 @@ while getopts "b:t:p:j:o:svh" opt; do
         *) usage ;;
     esac
 done
+
+# ===== Validate format =====
+case "$FORMAT" in
+    text|json|csv) ;;
+    *) echo -e "${RED}[ERROR] Invalid format '${FORMAT}'. Use: text, json, csv${NC}"; exit 1 ;;
+esac
 
 # ===== Resolve SSH command =====
 if $USE_SUDO; then
@@ -111,7 +120,25 @@ fetch_packages() {
     return 0
 }
 
+# ===== Function: Version comparison helper =====
+# Returns: "upgrade" if target < baseline, "downgrade" if target > baseline
+get_version_action() {
+    local BASE_VER=$1
+    local TARG_VER=$2
+    # Use rpm's built-in version comparison via python (available on all RPM distros)
+    python3 -c "
+import rpm
+base = '$BASE_VER'
+targ = '$TARG_VER'
+result = rpm.labelCompare(('0', *base.split('-', 1)), ('0', *targ.split('-', 1)))
+# result > 0 means base > targ, so target needs upgrade
+# result < 0 means base < targ, so target needs downgrade
+print('upgrade' if result > 0 else 'downgrade')
+" 2>/dev/null || echo "upgrade"
+}
+
 # ===== Function: Compare two nodes =====
+# Sets global arrays: MISSING_PKGS, EXTRA_PKGS, MISMATCH_PKGS
 compare_nodes() {
     local BASELINE=$1
     local TARGET=$2
@@ -123,23 +150,21 @@ compare_nodes() {
     fetch_packages "${BASELINE}" "${BASE_PKG}" || return 1
     fetch_packages "${TARGET}"   "${TARG_PKG}" || return 1
 
-    # Extract name-only lists for set operations
     awk '{print $1}' "${BASE_PKG}" | sort > "${WORK_DIR}/${BASELINE}.names"
     awk '{print $1}' "${TARG_PKG}" | sort > "${WORK_DIR}/${TARGET}.names"
 
-    # Three groups: baseline-only, target-only, common names
     comm -23 "${WORK_DIR}/${BASELINE}.names" "${WORK_DIR}/${TARGET}.names" > "${WORK_DIR}/only_baseline.txt"
     comm -13 "${WORK_DIR}/${BASELINE}.names" "${WORK_DIR}/${TARGET}.names" > "${WORK_DIR}/only_target.txt"
     comm -12 "${WORK_DIR}/${BASELINE}.names" "${WORK_DIR}/${TARGET}.names" > "${WORK_DIR}/common_names.txt"
 
-    # Among common names, find version mismatches
+    # Version mismatch: store name, baseline ver, target ver, action
     : > "${WORK_DIR}/version_diff.txt"
     while IFS= read -r pkg; do
         BASE_VER=$(grep "^${pkg} " "${BASE_PKG}" | awk '{print $2}')
         TARG_VER=$(grep "^${pkg} " "${TARG_PKG}" | awk '{print $2}')
         if [[ "$BASE_VER" != "$TARG_VER" ]]; then
-            printf "%-40s  baseline: %-30s  target: %s\n" \
-                "${pkg}" "${BASE_VER}" "${TARG_VER}" >> "${WORK_DIR}/version_diff.txt"
+            ACTION=$(get_version_action "$BASE_VER" "$TARG_VER")
+            echo "${pkg}|${BASE_VER}|${TARG_VER}|${ACTION}" >> "${WORK_DIR}/version_diff.txt"
         fi
     done < "${WORK_DIR}/common_names.txt"
 
@@ -148,7 +173,24 @@ compare_nodes() {
     local DIFF_COUNT=$(wc -l < "${WORK_DIR}/version_diff.txt")
     local TOTAL_DIFF=$(( MISSING_COUNT + EXTRA_COUNT + DIFF_COUNT ))
 
-    # Write report
+    case "$FORMAT" in
+        json) write_report_json "$BASELINE" "$TARGET" "$BASE_PKG" "$TARG_PKG" "$REPORT_FILE" ;;
+        csv)  write_report_csv  "$BASELINE" "$TARGET" "$BASE_PKG" "$TARG_PKG" "$REPORT_FILE" ;;
+        *)    write_report_text "$BASELINE" "$TARGET" "$BASE_PKG" "$TARG_PKG" "$REPORT_FILE" ;;
+    esac
+
+    return $TOTAL_DIFF
+}
+
+# ===== Function: Write text report =====
+write_report_text() {
+    local BASELINE=$1 TARGET=$2 BASE_PKG=$3 TARG_PKG=$4 REPORT_FILE=$5
+
+    local MISSING_COUNT=$(wc -l < "${WORK_DIR}/only_baseline.txt")
+    local EXTRA_COUNT=$(wc -l < "${WORK_DIR}/only_target.txt")
+    local DIFF_COUNT=$(wc -l < "${WORK_DIR}/version_diff.txt")
+    local TOTAL_DIFF=$(( MISSING_COUNT + EXTRA_COUNT + DIFF_COUNT ))
+
     {
         echo "======================================================"
         echo "  Package Audit Report"
@@ -193,14 +235,100 @@ compare_nodes() {
             echo ""
             echo "[VERSION MISMATCH] ${DIFF_COUNT} package(s) with different versions:"
             echo "------------------------------------------------------"
-            cat "${WORK_DIR}/version_diff.txt" | sed 's/^/  /'
+            while IFS='|' read -r pkg bver tver action; do
+                printf "  %-40s  baseline: %-30s  target: %-30s  action: %s\n" \
+                    "$pkg" "$bver" "$tver" "$action"
+            done < "${WORK_DIR}/version_diff.txt"
         fi
 
         echo ""
         echo "======================================================"
     } > "${REPORT_FILE}"
+}
 
-    return $TOTAL_DIFF
+# ===== Function: Write JSON report =====
+write_report_json() {
+    local BASELINE=$1 TARGET=$2 BASE_PKG=$3 TARG_PKG=$4 REPORT_FILE=$5
+
+    local MISSING_COUNT=$(wc -l < "${WORK_DIR}/only_baseline.txt")
+    local EXTRA_COUNT=$(wc -l < "${WORK_DIR}/only_target.txt")
+    local DIFF_COUNT=$(wc -l < "${WORK_DIR}/version_diff.txt")
+
+    {
+        echo "{"
+        echo "  \"node\": \"${TARGET}\","
+        echo "  \"baseline\": \"${BASELINE}\","
+        echo "  \"generated\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\","
+
+        # Missing
+        echo "  \"missing\": ["
+        local first=true
+        if [[ $MISSING_COUNT -gt 0 ]]; then
+            while IFS= read -r pkg; do
+                [[ "$pkg" == "gpg-pubkey" ]] && continue
+                BASE_VER=$(grep "^${pkg} " "${BASE_PKG}" | awk '{print $2}')
+                $first || echo ","
+                printf '    {"name": "%s", "baseline_ver": "%s", "action": "install"}' \
+                    "$pkg" "$BASE_VER"
+                first=false
+            done < "${WORK_DIR}/only_baseline.txt"
+        fi
+        echo ""
+        echo "  ],"
+
+        # Extra
+        echo "  \"extra\": ["
+        first=true
+        if [[ $EXTRA_COUNT -gt 0 ]]; then
+            while IFS= read -r pkg; do
+                TARG_VER=$(grep "^${pkg} " "${TARG_PKG}" | awk '{print $2}')
+                $first || echo ","
+                printf '    {"name": "%s", "target_ver": "%s"}' "$pkg" "$TARG_VER"
+                first=false
+            done < "${WORK_DIR}/only_target.txt"
+        fi
+        echo ""
+        echo "  ],"
+
+        # Version mismatches
+        echo "  \"version_mismatch\": ["
+        first=true
+        if [[ $DIFF_COUNT -gt 0 ]]; then
+            while IFS='|' read -r pkg bver tver action; do
+                $first || echo ","
+                printf '    {"name": "%s", "baseline_ver": "%s", "target_ver": "%s", "action": "%s"}' \
+                    "$pkg" "$bver" "$tver" "$action"
+                first=false
+            done < "${WORK_DIR}/version_diff.txt"
+        fi
+        echo ""
+        echo "  ]"
+        echo "}"
+    } > "${REPORT_FILE}"
+}
+
+# ===== Function: Write CSV report =====
+write_report_csv() {
+    local BASELINE=$1 TARGET=$2 BASE_PKG=$3 TARG_PKG=$4 REPORT_FILE=$5
+
+    {
+        echo "node,category,package,baseline_ver,target_ver,action"
+
+        while IFS= read -r pkg; do
+            [[ "$pkg" == "gpg-pubkey" ]] && continue
+            BASE_VER=$(grep "^${pkg} " "${BASE_PKG}" | awk '{print $2}')
+            echo "${TARGET},missing,${pkg},${BASE_VER},,install"
+        done < "${WORK_DIR}/only_baseline.txt"
+
+        while IFS= read -r pkg; do
+            TARG_VER=$(grep "^${pkg} " "${TARG_PKG}" | awk '{print $2}')
+            echo "${TARGET},extra,${pkg},,${TARG_VER},"
+        done < "${WORK_DIR}/only_target.txt"
+
+        while IFS='|' read -r pkg bver tver action; do
+            echo "${TARGET},version_mismatch,${pkg},${bver},${tver},${action}"
+        done < "${WORK_DIR}/version_diff.txt"
+    } > "${REPORT_FILE}"
 }
 
 # ===== Function: Print summary line =====
@@ -214,15 +342,26 @@ print_summary_line() {
     fi
 }
 
+# ===== Function: Get file extension for format =====
+get_ext() {
+    case "$FORMAT" in
+        json) echo "json" ;;
+        csv)  echo "csv"  ;;
+        *)    echo "txt"  ;;
+    esac
+}
+
 # ===== Single Mode =====
 run_single() {
     echo -e "${BLUE}${BOLD}[INFO] Starting Package Audit (Single Mode)${NC}"
     echo -e "       Baseline : ${BASELINE_HOST}"
     echo -e "       Target   : ${TARGET_HOST}"
     echo -e "       SSH      : ${SSH_CMD}"
+    echo -e "       Format   : ${FORMAT}"
     echo "======================================================"
 
-    local REPORT_FILE="${WORK_DIR}/report_${TARGET_HOST}.txt"
+    local EXT=$(get_ext)
+    local REPORT_FILE="${WORK_DIR}/report_${TARGET_HOST}.${EXT}"
     compare_nodes "${BASELINE_HOST}" "${TARGET_HOST}" "${REPORT_FILE}"
     local DIFF=$?
 
@@ -232,8 +371,8 @@ run_single() {
 
     if [[ $DIFF -gt 0 ]]; then
         mkdir -p "${OUTPUT_DIR}"
-        cp "${REPORT_FILE}" "${OUTPUT_DIR}/audit_${TARGET_HOST}.txt"
-        echo -e "\n${YELLOW}Report saved: ${OUTPUT_DIR}/audit_${TARGET_HOST}.txt${NC}"
+        cp "${REPORT_FILE}" "${OUTPUT_DIR}/audit_${TARGET_HOST}.${EXT}"
+        echo -e "\n${YELLOW}Report saved: ${OUTPUT_DIR}/audit_${TARGET_HOST}.${EXT}${NC}"
     else
         echo -e "\n${GREEN}[OK] ${TARGET_HOST} matches baseline. No report file generated.${NC}"
     fi
@@ -258,9 +397,9 @@ run_sweep() {
 
     echo -e "       Found ${TOTAL} active node(s): ${NODE_LIST}"
     echo -e "       SSH      : ${SSH_CMD}"
+    echo -e "       Format   : ${FORMAT}"
     echo ""
 
-    # Interactive baseline selection
     echo -e "${CYAN}Select a baseline node:${NC}"
     for i in "${!NODES[@]}"; do
         printf "  [%3d] %s\n" "$((i+1))" "${NODES[$i]}"
@@ -294,14 +433,17 @@ run_sweep() {
 
     mkdir -p "${OUTPUT_DIR}"
 
+    local EXT=$(get_ext)
+
     audit_one_node() {
         local TARGET=$1
-        local REPORT="${WORK_DIR}/report_${TARGET}.txt"
+        local REPORT="${WORK_DIR}/report_${TARGET}.${EXT}"
         compare_nodes "${BASELINE_HOST}" "${TARGET}" "${REPORT}"
         echo "$? ${TARGET} ${REPORT}"
     }
     export -f audit_one_node fetch_packages compare_nodes
-    export WORK_DIR SSH_CMD BASELINE_HOST
+    export -f write_report_text write_report_json write_report_csv get_version_action
+    export WORK_DIR SSH_CMD BASELINE_HOST FORMAT EXT
 
     RESULTS=()
     if [[ $PARALLEL_JOBS -gt 1 ]]; then
@@ -322,6 +464,10 @@ run_sweep() {
 
     DIFF_NODES=()
     CLEAN_NODES=()
+    # extras_summary.txt: collect all EXTRA packages across nodes
+    local EXTRAS_FILE="${OUTPUT_DIR}/extras_summary.txt"
+    : > "${EXTRAS_FILE}.tmp"
+
     echo ""
     echo -e "${BOLD}Summary:${NC}"
     for result in "${RESULTS[@]}"; do
@@ -333,12 +479,29 @@ run_sweep() {
 
         if [[ $DIFF_COUNT -gt 0 ]]; then
             DIFF_NODES+=("$TARGET")
-            cp "${REPORT}" "${OUTPUT_DIR}/audit_${TARGET}.txt"
+            cp "${REPORT}" "${OUTPUT_DIR}/audit_${TARGET}.${EXT}"
             $VERBOSE && cat "${REPORT}"
+
+            # Collect extras for summary
+            if [[ -s "${WORK_DIR}/only_target.txt" ]]; then
+                EXTRA_PKGS=$(paste -sd',' "${WORK_DIR}/only_target.txt")
+                echo "${TARGET}: ${EXTRA_PKGS}" >> "${EXTRAS_FILE}.tmp"
+            fi
         else
             CLEAN_NODES+=("$TARGET")
         fi
     done
+
+    # Write extras_summary.txt only if there are any extras
+    if [[ -s "${EXTRAS_FILE}.tmp" ]]; then
+        {
+            echo "# Extra packages by node (not present in baseline: ${BASELINE_HOST})"
+            echo "# Generated: $(date)"
+            echo ""
+            cat "${EXTRAS_FILE}.tmp"
+        } > "${EXTRAS_FILE}"
+    fi
+    rm -f "${EXTRAS_FILE}.tmp"
 
     echo ""
     echo "======================================================"
@@ -349,8 +512,12 @@ run_sweep() {
         echo ""
         echo -e "${YELLOW}Reports saved to: ${OUTPUT_DIR}/${NC}"
         for n in "${DIFF_NODES[@]}"; do
-            echo "  ${OUTPUT_DIR}/audit_${n}.txt"
+            echo "  ${OUTPUT_DIR}/audit_${n}.${EXT}"
         done
+        if [[ -f "${EXTRAS_FILE}" ]]; then
+            echo ""
+            echo -e "${YELLOW}Extras summary: ${EXTRAS_FILE}${NC}"
+        fi
     else
         echo -e "\n${GREEN}[OK] All nodes match baseline. No report files generated.${NC}"
     fi
