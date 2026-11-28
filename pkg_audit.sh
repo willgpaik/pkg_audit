@@ -51,13 +51,13 @@ FORMAT="text"
 usage() {
     awk '/^# Script:/{found=1} found && /^#/{print} found && /^[^#]/{exit}' "$0" \
         | sed 's/^# \{0,1\}//'
-    exit 0
+    exit $1
 }
 
 # ===== Argument Parsing =====
 for arg in "$@"; do
     case "$arg" in
-        --help)    usage ;;
+        --help)    usage 0;;
         --version) grep '^# Version:' "$0" | sed 's/^# //'; exit 0 ;;
     esac
 done
@@ -72,8 +72,8 @@ while getopts "b:t:p:f:j:o:svh" opt; do
         o) OUTPUT_DIR="$OPTARG" ;;
         s) USE_SUDO=true ;;
         v) VERBOSE=true ;;
-        h) usage ;;
-        *) usage ;;
+        h) usage 0;;
+        *) usage 1;;
     esac
 done
 
@@ -93,7 +93,7 @@ fi
 # ===== Validation =====
 if ! $SWEEP_MODE && { [[ -z "$BASELINE_HOST" ]] || [[ -z "$TARGET_HOST" ]]; }; then
     echo -e "${RED}[ERROR] Single mode requires -b and -t.${NC}"
-    usage
+    usage 1
 fi
 
 # ===== Temp workspace =====
