@@ -1,0 +1,11 @@
+#!/bin/bash
+# Fake ssh for tests: returns a prepared package list instead of
+# connecting to a real node.
+# pkg_audit calls: ssh -o ... -o ... -q HOST "rpm -qa ..."
+host="${@: -2:1}"                                  # second-to-last argument
+fixture="$(dirname "$0")/../fixtures/${host}.txt"
+
+if [[ ! -f "$fixture" ]]; then
+    exit 255                                       # same code real ssh uses on connection failure
+fi
+sort -k1,1 "$fixture"

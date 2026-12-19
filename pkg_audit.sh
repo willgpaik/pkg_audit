@@ -73,14 +73,14 @@ while getopts "b:t:p:f:j:o:svh" opt; do
         s) USE_SUDO=true ;;
         v) VERBOSE=true ;;
         h) usage 0;;
-        *) usage 1;;
+        *) usage 2;;
     esac
 done
 
 # ===== Validate format =====
 case "$FORMAT" in
     text|json|csv) ;;
-    *) echo -e "${RED}[ERROR] Invalid format '${FORMAT}'. Use: text, json, csv${NC}"; exit 1 ;;
+    *) echo -e "${RED}[ERROR] Invalid format '${FORMAT}'. Use: text, json, csv${NC}"; exit 2 ;;
 esac
 
 # ===== Resolve SSH command =====
@@ -93,7 +93,7 @@ fi
 # ===== Validation =====
 if ! $SWEEP_MODE && { [[ -z "$BASELINE_HOST" ]] || [[ -z "$TARGET_HOST" ]]; }; then
     echo -e "${RED}[ERROR] Single mode requires -b and -t.${NC}"
-    usage 1
+    usage 2
 fi
 
 # ===== Temp workspace =====
@@ -138,7 +138,7 @@ print('upgrade' if result > 0 else 'downgrade')
 }
 
 # ===== Function: Compare two nodes =====
-# Sets global arrays: MISSING_PKGS, EXTRA_PKGS, MISMATCH_PKGS
+# Returns: 0 = no differences, 1 = drift found, 2 = could not fetch package lists
 compare_nodes() {
     local BASELINE=$1
     local TARGET=$2
@@ -147,8 +147,8 @@ compare_nodes() {
     local BASE_PKG="${WORK_DIR}/${BASELINE}.txt"
     local TARG_PKG="${WORK_DIR}/${TARGET}.txt"
 
-    fetch_packages "${BASELINE}" "${BASE_PKG}" || return 1
-    fetch_packages "${TARGET}"   "${TARG_PKG}" || return 1
+    fetch_packages "${BASELINE}" "${BASE_PKG}" || return 2
+    fetch_packages "${TARGET}"   "${TARG_PKG}" || return 2
 
     awk '{print $1}' "${BASE_PKG}" | sort > "${WORK_DIR}/${BASELINE}.names"
     awk '{print $1}' "${TARG_PKG}" | sort > "${WORK_DIR}/${TARGET}.names"
@@ -179,7 +179,10 @@ compare_nodes() {
         *)    write_report_text "$BASELINE" "$TARGET" "$BASE_PKG" "$TARG_PKG" "$REPORT_FILE" ;;
     esac
 
-    return $TOTAL_DIFF
+    if [[ $TOTAL_DIFF -gt 0 ]]; then
+        return 1
+    fi
+    return 0
 }
 
 # ===== Function: Write text report =====
@@ -363,19 +366,26 @@ run_single() {
     local EXT=$(get_ext)
     local REPORT_FILE="${WORK_DIR}/report_${TARGET_HOST}.${EXT}"
     compare_nodes "${BASELINE_HOST}" "${TARGET_HOST}" "${REPORT_FILE}"
-    local DIFF=$?
+    local STATUS=$?
 
-    if $VERBOSE || [[ $DIFF -gt 0 ]]; then
-        cat "${REPORT_FILE}"
-    fi
-
-    if [[ $DIFF -gt 0 ]]; then
-        mkdir -p "${OUTPUT_DIR}"
-        cp "${REPORT_FILE}" "${OUTPUT_DIR}/audit_${TARGET_HOST}.${EXT}"
-        echo -e "\n${YELLOW}Report saved: ${OUTPUT_DIR}/audit_${TARGET_HOST}.${EXT}${NC}"
-    else
-        echo -e "\n${GREEN}[OK] ${TARGET_HOST} matches baseline. No report file generated.${NC}"
-    fi
+    case $STATUS in
+        0)
+            $VERBOSE && cat "${REPORT_FILE}"
+            echo -e "\n${GREEN}[OK] ${TARGET_HOST} matches baseline. No report file generated.${NC}"
+            exit 0
+            ;;
+        1)
+            cat "${REPORT_FILE}"
+            mkdir -p "${OUTPUT_DIR}"
+            cp "${REPORT_FILE}" "${OUTPUT_DIR}/audit_${TARGET_HOST}.${EXT}"
+            echo -e "\n${YELLOW}Report saved: ${OUTPUT_DIR}/audit_${TARGET_HOST}.${EXT}${NC}"
+            exit 1
+            ;;
+        *)
+            echo -e "\n${RED}[ERROR] Audit could not be completed for ${TARGET_HOST}. No report generated.${NC}"
+            exit 2
+            ;;
+    esac
 }
 
 # ===== Sweep Mode =====
