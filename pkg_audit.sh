@@ -1,11 +1,11 @@
 #!/bin/bash
 # Script: pkg_audit.sh
-# Version: v1.1
+# Version: v2.0.0-dev
 # Description: Audit RPM package consistency across cluster nodes.
 #              Supports single-pair comparison or full partition sweep.
 #              Outputs text, JSON, or CSV reports for Ansible integration.
 # Author: Ghanghoon "Will" Paik
-# Updated: May 2026
+# Updated: Dec 2026
 #
 # Prerequisites:
 #   - SSH public key authentication required between nodes
